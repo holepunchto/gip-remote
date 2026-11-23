@@ -32,17 +32,16 @@ A pin is read-only and does not move. `pushRef`, `push`, `setHead`, `deleteBranc
 A branch can be force-pushed and a tag moved; a position in a signed log always resolves to the
 same bytes, from whichever peer has them.
 
-The caller replicates the log before opening a pin, since `ready()` rejects a version the log
-cannot satisfy — a different fork, or a length it doesn't have:
-
 ```js
-const core = store.get({ key })
-await core.ready()
-await core.update({ wait: true })
-
 const pinned = new Remote(store.session(), link)
-await pinned.ready() // throws on a fork mismatch or a missing length
+swarm.join(pinned.discoveryKey)
+await pinned.ready()
 ```
+
+`ready()` holds `findingPeers`, waits for a peer and for the log, and then rejects a version the
+log cannot satisfy: a different fork, or a length that never arrives within `opts.timeout`.
+`wait: false` skips the waiting and requires the log to be long enough already, for a caller doing
+its own fetching.
 
 Blocks themselves still arrive lazily, and nothing past the pin is ever fetched.
 
@@ -137,6 +136,11 @@ Create a new remote.
 - `opts.swarm` - a Hyperswarm instance
 - `opts.key` - optional public key to open an existing remote
 - `opts.timeout` - peer discovery timeout in ms (default `240000`)
+- `opts.wait` - whether opening a pinned remote waits for the log to reach its length
+  (default `true`). `false` requires it to be there already.
+- `opts.core` - a core to open instead of one taken from the store, for a caller that fetches the
+  log itself. It must be the core the link names. The caller made it, so the caller closes it:
+  `remote.close()` closes only the store session it was given.
 
 #### `remote.key`
 

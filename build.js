@@ -120,6 +120,51 @@ const DB_DIR = 'schema/hyperdb'
     ]
   })
 
+  const ops = schema.namespace('gipop')
+
+  ops.register({
+    name: 'objects',
+    fields: [
+      { name: 'objects', type: '@gip/objects', array: true },
+      { name: 'chunks', type: '@gip/object-chunks', array: true }
+    ]
+  })
+
+  ops.register({
+    name: 'ref',
+    fields: [
+      { name: 'ref', type: 'string', required: true },
+      { name: 'oid', type: 'string', required: true },
+      { name: 'checked', type: 'bool', required: true },
+      { name: 'expect', type: 'string', required: false },
+      { name: 'commits', type: 'string', array: true },
+      { name: 'head', type: 'string', required: false }
+    ]
+  })
+
+  ops.register({
+    name: 'ref-delete',
+    fields: [
+      { name: 'ref', type: 'string', required: true },
+      { name: 'checked', type: 'bool', required: true },
+      { name: 'expect', type: 'string', required: false }
+    ]
+  })
+
+  ops.register({
+    name: 'head',
+    fields: [{ name: 'branch', type: 'string', required: true }]
+  })
+
+  ops.register({
+    name: 'repo',
+    fields: [
+      { name: 'name', type: 'string', required: true },
+      { name: 'key', type: 'buffer', required: false },
+      { name: 'description', type: 'string', required: false }
+    ]
+  })
+
   Hyperschema.toDisk(schema)
 }
 

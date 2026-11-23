@@ -3,6 +3,8 @@ import { Readable } from 'streamx'
 interface RemoteOpts {
   timeout?: number
   blind?: any
+  wait?: boolean
+  core?: any
 }
 
 interface Version {

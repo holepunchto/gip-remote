@@ -6,6 +6,8 @@ const def = require('./schema/hyperdb/index')
 const RemoteDrive = require('./lib/drive')
 const cacheBlocks = require('./lib/block-cache')
 const GitPearLink = require('./lib/link')
+const ops = require('./lib/ops')
+const OpWriter = require('./lib/op-writer')
 const {
   parseCommit,
   parseTag,
@@ -37,6 +39,8 @@ const INDEXED = ''
 const BLOCK_CACHE_BYTES = 32 * 1024 * 1024
 const EMPTY = Buffer.alloc(0)
 
+function noop() {}
+
 function toVersion(o) {
   const length = o?.length ?? -1
   if (length < 0) return null
@@ -48,6 +52,8 @@ class Remote extends ReadyResource {
   _link = null
   _name = null
   _version = null
+  _expectKey = null
+  _wait = true
   _timeout = 0
   _writeLock = new ScopeLock()
   // Oids this session knows are in the store with everything they link to.
@@ -67,10 +73,17 @@ class Remote extends ReadyResource {
     this._link =
       typeof link === 'string' && link.startsWith('git+pear:') ? GitPearLink.parse(link) : link
 
-    let config
+    this._base = opts.base || null
+    if (this._base) {
+      this._name = typeof this._link === 'string' ? this._link : this._link.name
+      this._db = null
+      this._timeout = opts.timeout || 240_000
+      return
+    }
+
+    let config = null
     if (typeof this._link === 'string') {
       this._name = this._link
-      config = { core: store.get({ name: this._link }) }
     } else if (this._link.drive) {
       this._name = this._link.pathname?.split('/').slice(1)[0]
       config = { key: this._link.drive.key }
@@ -82,6 +95,13 @@ class Remote extends ReadyResource {
       this._version = toVersion({ fork, length })
     }
 
+    if (opts.core) {
+      this._expectKey = config?.key ?? null
+      config = { core: opts.core }
+    } else if (config === null) {
+      config = { core: store.get({ name: this._name }) }
+    }
+
     // A pin must not follow the log: autoUpdate would move the view off the
     // pinned length the moment the writer appends.
     const autoUpdate = this._version === null
@@ -91,12 +111,58 @@ class Remote extends ReadyResource {
     cacheBlocks(bee.core, BLOCK_CACHE_BYTES)
     this._db = HyperDB.bee2(bee, def, { autoUpdate, length })
 
+    this._wait = opts.wait !== false
     this._timeout = opts.timeout || 240_000
+
+    this.ready().catch(noop)
   }
 
   async _open() {
+    if (this._base) {
+      await this._base.ready()
+      this._db = HyperDB.bee2(this._base.bee, def, { autoUpdate: true })
+    }
     await this._db.ready()
-    if (this._version !== null) this._assertVersion()
+    if (this._expectKey !== null) this._assertKey()
+    if (this._version !== null) await this._openVersion()
+  }
+
+  async _openVersion() {
+    const core = this._db.core
+
+    if (this._wait && core.length < this._version.length) {
+      const done = core.findingPeers()
+      try {
+        await this._peers(core)
+        await this._untilLength(core)
+      } finally {
+        done()
+      }
+    }
+
+    this._assertVersion()
+  }
+  async _untilLength(core) {
+    const { length } = this._version
+    let timer = null
+
+    const expired = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), this._timeout)
+    })
+
+    try {
+      while (core.length < length && this.closing === null) {
+        const upgraded = await Promise.race([core.update({ wait: true }), expired])
+        if (upgraded === null || upgraded === false) return
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  _assertKey() {
+    if (Buffer.compare(this._db.core.key, this._expectKey) === 0) return
+    throw new Error('Core mismatch: the core given is not the one the link names')
   }
 
   // A pinned remote opens at its version or not at all, so the caller
@@ -143,7 +209,7 @@ class Remote extends ReadyResource {
   // on flush, nothing on error.
   // `landed` runs once the write is durable, still behind the lock.
   async _transaction(fn, landed) {
-    return this._locked(() => this._write(fn, landed))
+    return await this._locked(() => this._write(fn, landed))
   }
 
   async _write(fn, landed) {
@@ -169,11 +235,11 @@ class Remote extends ReadyResource {
   }
 
   get key() {
-    return this._db.core.key
+    return this._base ? this._base.key : this._db.core.key
   }
 
   get discoveryKey() {
-    return this._db.core.discoveryKey
+    return this._base ? this._base.discoveryKey : this._db.core.discoveryKey
   }
 
   get availablePeers() {
@@ -201,7 +267,7 @@ class Remote extends ReadyResource {
   // --- Objects ---
 
   async getObject(oid) {
-    return getObject(this._db, oid)
+    return await getObject(this._db, oid)
   }
 
   // --- Refs / Branches ---
@@ -213,10 +279,30 @@ class Remote extends ReadyResource {
 
   async setHead(branch) {
     this._assertUnpinned('set head')
+    if (this._base) {
+      await this._emit('head', { branch })
+      this._autoHead = null
+      return
+    }
     return this._transaction(
       (w) => w.tx.insert('@gip/head', { branch }),
       () => (this._autoHead = null)
     )
+  }
+
+  async _emit(type, body) {
+    await this._base.append(ops.encode(type, body))
+    await this._base.update()
+  }
+
+  async _emitDelete(ref, target, expect) {
+    const existed = (await this._tip(this._db, target)) !== null
+    await this._emit('ref-delete', {
+      ref,
+      checked: expect !== undefined,
+      expect: expect === undefined ? null : expect
+    })
+    return existed
   }
 
   async getAllRefs() {
@@ -251,7 +337,11 @@ class Remote extends ReadyResource {
 
   async deleteBranch(branchName) {
     this._assertUnpinned('delete branch')
-    return this._transaction((w) => this._deleteBranch(w, branchName))
+    if (this._base) {
+      const ref = 'refs/heads/' + branchName
+      return await this._emitDelete(ref, parseRef(ref), undefined)
+    }
+    return await this._transaction((w) => this._deleteBranch(w, branchName))
   }
 
   async _deleteBranch(w, branchName) {
@@ -284,7 +374,11 @@ class Remote extends ReadyResource {
 
   async deleteTag(tagName) {
     this._assertUnpinned('delete tag')
-    return this._transaction((w) => this._deleteTag(w, tagName))
+    if (this._base) {
+      const ref = 'refs/tags/' + tagName
+      return await this._emitDelete(ref, parseRef(ref), undefined)
+    }
+    return await this._transaction((w) => this._deleteTag(w, tagName))
   }
 
   async _deleteTag(w, tagName) {
@@ -307,16 +401,73 @@ class Remote extends ReadyResource {
   async deleteRef(ref, opts = {}) {
     const target = parseRef(ref)
 
+    if (this._base) {
+      await this._expect(this._db, target, opts.expect)
+      if (!target.tag) await this._assertNotHead(this._db, target, ref)
+      return this._emitDelete(ref, target, opts.expect)
+    }
+
     return this._transaction(async (w) => {
       await this._expect(w, target, opts.expect)
       if (target.tag) return this._deleteTag(w, target.name)
 
-      const head = await w.get('@gip/head', {})
-      if (head && head.branch === target.name && (await this._tip(w, target)) !== null) {
-        throw error('DELETE_HEAD', 'Refusing to delete the head branch: ' + ref)
-      }
+      await this._assertNotHead(w, target, ref)
       return this._deleteBranch(w, target.name)
     })
+  }
+
+  async applyOps(nodes, db) {
+    for (const node of nodes) {
+      const op = ops.decode(node.value)
+      if (op.type === null) continue
+
+      const writes = new Writes(db)
+      try {
+        await this._carry(op, writes)
+        await writes.flush()
+      } catch (err) {
+        writes.close()
+        throw err
+      }
+    }
+  }
+
+  async _carry(op, w) {
+    const body = op.body
+
+    if (op.type === 'objects') {
+      for (const row of body.objects) await w.insert('@gip/objects', row)
+      for (const row of body.chunks) await w.insert('@gip/object-chunks', row)
+      return
+    }
+
+    if (op.type === 'head') return w.tx.insert('@gip/head', { branch: body.branch })
+
+    if (op.type === 'repo') {
+      return w.tx.insert('@gip/repos', {
+        name: body.name,
+        key: body.key,
+        description: body.description
+      })
+    }
+
+    const target = parseRef(body.ref)
+
+    if (body.checked && (await this._tip(w, target)) !== body.expect) return
+
+    if (op.type === 'ref-delete') {
+      if (target.tag) return this._deleteTag(w, target.name)
+      return this._deleteBranch(w, target.name)
+    }
+
+    return this._point(w, target, body.oid, new Set(body.commits), { head: body.head })
+  }
+
+  async _assertNotHead(db, target, ref) {
+    const head = await db.get('@gip/head', {})
+    if (head && head.branch === target.name && (await this._tip(db, target)) !== null) {
+      throw error('DELETE_HEAD', 'Refusing to delete the head branch: ' + ref)
+    }
   }
 
   async _tip(db, target) {
@@ -346,7 +497,7 @@ class Remote extends ReadyResource {
   // `name` is a branch name, or `tags/<name>` for a tag.
   async push(name, oid, objects, opts) {
     const ref = name.startsWith('tags/') ? 'refs/' + name : 'refs/heads/' + name
-    return this.pushRef(ref, oid, objects, opts)
+    return await this.pushRef(ref, oid, objects, opts)
   }
 
   // Point `ref` (`refs/heads/<name>` or `refs/tags/<name>`) at `oid`.
@@ -372,12 +523,31 @@ class Remote extends ReadyResource {
       // real, in the transaction that moves the ref.
       await this._expect(this._db, target, opts.expect)
 
-      const sent = await this._store(objects)
+      const out = this._base ? new OpWriter(this._base, BATCH, BATCH_BYTES) : null
+      const { sent, commits } = await this._store(objects, out)
+      const head = target.tag ? null : await this._headFor(this._db, target.name)
+
+      if (this._base) {
+        await out.flush()
+        await this._base.append(
+          ops.encode('ref', {
+            ref,
+            oid,
+            checked: opts.expect !== undefined,
+            expect: opts.expect === undefined ? null : opts.expect,
+            commits: [...commits],
+            head
+          })
+        )
+        await this._base.update()
+        if (head) this._autoHead = head
+        return
+      }
 
       await this._write(
-        (w) => this._point(w, target, oid, sent, opts),
-        (head) => {
-          if (head) this._autoHead = head
+        (w) => this._point(w, target, oid, sent, { ...opts, head }),
+        (installed) => {
+          if (installed) this._autoHead = installed
         }
       )
     })
@@ -390,8 +560,9 @@ class Remote extends ReadyResource {
   // Write the objects the remote doesn't have, and check that whatever they
   // link to is in the push or in the store (MISSING_OBJECTS). Returns the
   // oids of the push. Memory is one batch plus those oids.
-  async _store(source) {
+  async _store(source, out = null) {
     const sent = new Set()
+    const commits = new Set()
     const wanted = new Set()
     let batch = []
     let bytes = 0
@@ -400,13 +571,14 @@ class Remote extends ReadyResource {
       const objects = batch
       batch = []
       bytes = 0
-      if (objects.length > 0) await this._putBatch(objects)
+      if (objects.length > 0) await this._putBatch(objects, out)
     }
 
     const entries = source instanceof Map ? source : withOids(source)
     for await (let [oid, obj] of entries) {
       if (sent.has(oid)) continue
       sent.add(oid)
+      if (obj.type === 'commit') commits.add(oid)
       wanted.delete(oid)
       // Stored and checked earlier this session
       if (this._storedOids.has(oid)) continue
@@ -415,7 +587,7 @@ class Remote extends ReadyResource {
         // Only a blob is worth streaming: anything else has links to read
         if (obj.chunks && obj.type !== 'blob') obj = await join({ ...obj })
         await flush()
-        await this._putChunked(oid, obj)
+        await this._putChunked(oid, obj, out)
       } else {
         if (obj.chunks) obj = await join({ ...obj })
         bytes += obj.size
@@ -438,18 +610,20 @@ class Remote extends ReadyResource {
     if (missing.length > 0) throw missingObjects(missing)
 
     for (const oid of sent) this._storedOids.add(oid)
-    return sent
+    return { sent, commits }
   }
 
-  async _putBatch(objects) {
-    return this._write(async (w) => {
+  async _putBatch(objects, out = null) {
+    const rows = async (w) => {
       const fresh = await this._fresh(objects)
       const deflated = fresh.map(([, obj]) => deflateInline(obj.data || EMPTY))
       for (let i = 0; i < fresh.length; i++) {
         const [oid, { type, size }] = fresh[i]
-        await w.tx.insert('@gip/objects', { oid, type, size, data: deflated[i] })
+        await w.insert('@gip/objects', { oid, type, size, data: deflated[i] })
       }
-    })
+    }
+    if (out) return await rows(out)
+    return await this._write((w) => rows(w.tx))
   }
 
   async _fresh(objects) {
@@ -459,8 +633,17 @@ class Remote extends ReadyResource {
     return objects.filter((_, i) => !existing[i])
   }
 
-  async _putChunked(oid, obj) {
+  async _putChunked(oid, obj, out = null) {
     if (await this._has(oid)) return
+
+    if (out) {
+      return putChunked(
+        () => out,
+        oid,
+        obj,
+        () => {}
+      )
+    }
 
     let tx = this._db.transaction()
     try {
@@ -575,12 +758,7 @@ class Remote extends ReadyResource {
       objects: []
     })
 
-    // 4. Default the head: the first branch pushed, until main (else master)
-    // arrives in the same session. A head set with setHead is never moved.
-    const head = await w.get('@gip/head', {})
-    const defaulted =
-      !head || (head.branch === this._autoHead && headRank(refName) < headRank(head.branch))
-    if (defaulted) await w.tx.insert('@gip/head', { branch: refName })
+    if (opts.head) await w.tx.insert('@gip/head', { branch: opts.head })
 
     // 5. Write the file index. It is marked as behind the ref until its last
     // row is in.
@@ -593,7 +771,14 @@ class Remote extends ReadyResource {
       commitOid: commit.tree
     })
 
-    return defaulted ? refName : null
+    return opts.head || null
+  }
+
+  async _headFor(db, refName) {
+    const head = await db.get('@gip/head', {})
+    if (!head) return refName
+    if (head.branch === this._autoHead && headRank(refName) < headRank(head.branch)) return refName
+    return null
   }
 
   // Bring the @gip/files rows of a branch in line with `files`.
@@ -810,34 +995,35 @@ class Remote extends ReadyResource {
 
   async waitForPeers() {
     await this.ready()
-
-    if (this.availablePeers === 0) {
-      const core = this._db.core
-      await new Promise((resolve, reject) => {
-        const cleanup = () => {
-          clearTimeout(timer)
-          core.removeListener('peer-add', onPeer)
-          this.removeListener('close', onClose)
-        }
-        const onPeer = () => {
-          cleanup()
-          resolve()
-        }
-        const onClose = () => {
-          cleanup()
-          reject(new Error('Remote closed while waiting for peers'))
-        }
-        const timer = setTimeout(() => {
-          cleanup()
-          reject(new Error(`Timeout waiting for peers after ${this._timeout}ms`))
-        }, this._timeout)
-
-        core.on('peer-add', onPeer)
-        this.once('close', onClose)
-      })
-    }
-
+    await this._peers(this._db.core)
     await this._db.update()
+  }
+
+  async _peers(core) {
+    if (core.peers.length > 0) return
+
+    await new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        core.removeListener('peer-add', onPeer)
+        this.removeListener('close', onClose)
+      }
+      const onPeer = () => {
+        cleanup()
+        resolve()
+      }
+      const onClose = () => {
+        cleanup()
+        reject(new Error('Remote closed while waiting for peers'))
+      }
+      const timer = setTimeout(() => {
+        cleanup()
+        reject(new Error(`Timeout waiting for peers after ${this._timeout}ms`))
+      }, this._timeout)
+
+      core.on('peer-add', onPeer)
+      this.once('close', onClose)
+    })
   }
 }
 
@@ -1020,5 +1206,7 @@ module.exports = {
   RemoteDrive,
   GitPearLink,
   parseCommit,
-  walkTree
+  walkTree,
+  ops,
+  def
 }
