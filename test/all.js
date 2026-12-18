@@ -7,6 +7,7 @@ async function runTests() {
 
   test.pause()
 
+  await import('./autobase.js')
   await import('./basic.js')
   await import('./chunk-boundaries.js')
   await import('./compression.js')

@@ -1,5 +1,5 @@
 {
-  "version": 5,
+  "version": 7,
   "schema": [
     {
       "name": "repos",
@@ -314,6 +314,136 @@
           "required": true,
           "type": "string",
           "version": 5
+        }
+      ]
+    },
+    {
+      "name": "objects",
+      "namespace": "gipop",
+      "compact": false,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "objects",
+          "array": true,
+          "type": "@gip/objects",
+          "version": 6
+        },
+        {
+          "name": "chunks",
+          "array": true,
+          "type": "@gip/object-chunks",
+          "version": 6
+        }
+      ]
+    },
+    {
+      "name": "ref",
+      "namespace": "gipop",
+      "compact": false,
+      "flagsPosition": 2,
+      "fields": [
+        {
+          "name": "ref",
+          "required": true,
+          "type": "string",
+          "version": 6
+        },
+        {
+          "name": "oid",
+          "required": true,
+          "type": "string",
+          "version": 6
+        },
+        {
+          "name": "checked",
+          "required": false,
+          "type": "bool",
+          "version": 6
+        },
+        {
+          "name": "expect",
+          "required": false,
+          "type": "string",
+          "version": 6
+        },
+        {
+          "name": "commits",
+          "array": true,
+          "type": "string",
+          "version": 7
+        },
+        {
+          "name": "head",
+          "required": false,
+          "type": "string",
+          "version": 7
+        }
+      ]
+    },
+    {
+      "name": "ref-delete",
+      "namespace": "gipop",
+      "compact": false,
+      "flagsPosition": 1,
+      "fields": [
+        {
+          "name": "ref",
+          "required": true,
+          "type": "string",
+          "version": 6
+        },
+        {
+          "name": "checked",
+          "required": false,
+          "type": "bool",
+          "version": 6
+        },
+        {
+          "name": "expect",
+          "required": false,
+          "type": "string",
+          "version": 6
+        }
+      ]
+    },
+    {
+      "name": "head",
+      "namespace": "gipop",
+      "compact": false,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "branch",
+          "required": true,
+          "type": "string",
+          "version": 6
+        }
+      ]
+    },
+    {
+      "name": "repo",
+      "namespace": "gipop",
+      "compact": false,
+      "flagsPosition": 1,
+      "fields": [
+        {
+          "name": "name",
+          "required": true,
+          "type": "string",
+          "version": 6
+        },
+        {
+          "name": "key",
+          "required": false,
+          "type": "buffer",
+          "version": 6
+        },
+        {
+          "name": "description",
+          "required": false,
+          "type": "string",
+          "version": 6
         }
       ]
     }

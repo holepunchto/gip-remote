@@ -3,7 +3,7 @@ const b4a = require('b4a')
 const z32 = require('z32')
 const GitPearLink = require('../lib/link')
 
-test('link - parse', async (t) => {
+test('link - parse', (t) => {
   const key = b4a.alloc(32, 'test')
   const res = GitPearLink.parse(`git+pear://${z32.encode(key)}/my-repo`)
 
@@ -13,7 +13,7 @@ test('link - parse', async (t) => {
   t.is(res.pathname, '/my-repo')
 })
 
-test('link - parse w/length', async (t) => {
+test('link - parse w/length', (t) => {
   const key = b4a.alloc(32, 'test')
   const res = GitPearLink.parse(`git+pear://0.1.${z32.encode(key)}/my-repo`)
 
@@ -23,7 +23,7 @@ test('link - parse w/length', async (t) => {
   t.is(res.pathname, '/my-repo')
 })
 
-test('link - serialize', async (t) => {
+test('link - serialize', (t) => {
   const key = b4a.alloc(32, 'test')
   const url = GitPearLink.serialize({
     protocol: 'git+pear:',
@@ -44,7 +44,7 @@ test('link - serialize', async (t) => {
   t.is(res.pathname, '/my-repo')
 })
 
-test('link - serialize w/length', async (t) => {
+test('link - serialize w/length', (t) => {
   const key = b4a.alloc(32, 'test')
 
   const url = GitPearLink.serialize({
